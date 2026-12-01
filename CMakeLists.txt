@@ -64,6 +64,25 @@ endif()
 include(CTest)
 
 if(BUILD_TESTING)
+    function(add_crawler_test name)
+        add_executable(${name}_tests ${ARGN})
+        target_compile_features(${name}_tests PRIVATE cxx_std_20)
+        target_include_directories(${name}_tests PRIVATE src)
+        target_link_libraries(${name}_tests PRIVATE
+                nlohmann_json::nlohmann_json
+        )
+
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_compile_options(${name}_tests PRIVATE
+                    -Wall
+                    -Wextra
+                    -Wpedantic
+            )
+        endif()
+
+        add_test(NAME ${name} COMMAND ${name}_tests)
+    endfunction()
+
     add_executable(search_options_tests
             tests/search_options_test.cpp
             src/search_options.cpp
@@ -238,4 +257,12 @@ if(BUILD_TESTING)
     endif()
 
     add_test(NAME analysis_e2e COMMAND analysis_e2e_tests)
+
+    # --- Tree A ---
+
+    # --- Tree B ---
+
+    # --- Tree C+D ---
+
+    # --- Integration ---
 endif()
