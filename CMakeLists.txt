@@ -259,6 +259,38 @@ if(BUILD_TESTING)
     add_test(NAME analysis_e2e COMMAND analysis_e2e_tests)
 
     # --- Tree A ---
+    add_library(crawler_tree_a STATIC
+            src/github_client_v2.cpp
+            src/github_response_parser.cpp
+            src/github_repository_source.cpp
+    )
+    target_compile_features(crawler_tree_a PUBLIC cxx_std_20)
+    target_include_directories(crawler_tree_a PUBLIC src)
+    target_link_libraries(crawler_tree_a PUBLIC
+            httplib::httplib
+            nlohmann_json::nlohmann_json
+    )
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(crawler_tree_a PRIVATE
+                -Wall
+                -Wextra
+                -Wpedantic
+        )
+    endif()
+
+    add_crawler_test(github_request
+            tests/github_request_test.cpp
+    )
+    target_link_libraries(github_request_tests PRIVATE crawler_tree_a)
+
+    add_crawler_test(github_response_parser
+            tests/github_response_parser_test.cpp
+    )
+    target_compile_definitions(github_response_parser_tests PRIVATE
+            TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+    )
+    target_link_libraries(github_response_parser_tests PRIVATE crawler_tree_a)
 
     # --- Tree B ---
 
