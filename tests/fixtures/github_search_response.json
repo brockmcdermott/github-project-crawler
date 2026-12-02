@@ -1,0 +1,28 @@
+{
+  "total_count": 2,
+  "incomplete_results": false,
+  "items": [
+    {
+      "owner": { "login": "octocat" },
+      "name": "hello-world",
+      "description": "A complete repository",
+      "stargazers_count": 5000,
+      "forks_count": 750,
+      "language": "C++",
+      "size": 2048,
+      "updated_at": "2026-11-20T10:30:00Z",
+      "html_url": "https://github.com/octocat/hello-world"
+    },
+    {
+      "owner": { "login": "usu-cs" },
+      "name": "crawler",
+      "description": null,
+      "stargazers_count": 1200,
+      "forks_count": 125,
+      "language": null,
+      "size": 512,
+      "updated_at": "2026-11-18T08:00:00Z",
+      "html_url": "https://github.com/usu-cs/crawler"
+    }
+  ]
+}
