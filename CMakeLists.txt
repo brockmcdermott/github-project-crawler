@@ -316,6 +316,38 @@ if(BUILD_TESTING)
 
 
     # --- Tree C+D ---
+    add_library(crawler_tree_cd STATIC
+            src/sort_strategy.cpp
+            src/repository_analyzer_v2.cpp
+            src/command_line_parser.cpp
+            src/repository_reporter.cpp
+            src/crawler_application.cpp
+    )
+    target_compile_features(crawler_tree_cd PUBLIC cxx_std_20)
+    target_include_directories(crawler_tree_cd PUBLIC src)
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(crawler_tree_cd PRIVATE
+                -Wall
+                -Wextra
+                -Wpedantic
+        )
+    endif()
+
+    add_crawler_test(sort_strategy tests/sort_strategy_test.cpp)
+    target_link_libraries(sort_strategy_tests PRIVATE crawler_tree_cd)
+
+    add_crawler_test(repository_analyzer_v2 tests/repository_analyzer_v2_test.cpp)
+    target_link_libraries(repository_analyzer_v2_tests PRIVATE crawler_tree_cd)
+
+    add_crawler_test(command_line_parser tests/command_line_parser_test.cpp)
+    target_link_libraries(command_line_parser_tests PRIVATE crawler_tree_cd)
+
+    add_crawler_test(repository_reporter tests/repository_reporter_test.cpp)
+    target_link_libraries(repository_reporter_tests PRIVATE crawler_tree_cd)
+
+    add_crawler_test(crawler_application tests/crawler_application_test.cpp)
+    target_link_libraries(crawler_application_tests PRIVATE crawler_tree_cd)
 
     # --- Integration ---
 endif()
