@@ -293,6 +293,27 @@ if(BUILD_TESTING)
     target_link_libraries(github_response_parser_tests PRIVATE crawler_tree_a)
 
     # --- Tree B ---
+    add_crawler_test(repository_json_codec
+            tests/repository_json_codec_test.cpp
+            src/repository_json_codec.cpp
+    )
+    target_compile_definitions(repository_json_codec_tests PRIVATE
+            TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+    )
+    add_crawler_test(json_repository_source
+            tests/json_repository_source_test.cpp
+            src/json_repository_source.cpp
+            src/repository_json_codec.cpp
+    )
+    target_compile_definitions(json_repository_source_tests PRIVATE
+            TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+    )
+    add_crawler_test(json_repository_exporter
+            tests/json_repository_exporter_test.cpp
+            src/json_repository_exporter.cpp
+            src/repository_json_codec.cpp
+    )
+
 
     # --- Tree C+D ---
 
