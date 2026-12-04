@@ -218,19 +218,16 @@ public:
         const std::vector<Repository>& repositories,
         const AnalysisOptions& options,
         const SortStrategy& sort_strategy) const;
-
-private:
-    bool matches_filters(
-        const Repository& repository,
-        const AnalysisOptions& options) const;
 };
 ```
+
+The filter predicate is a free helper function in an unnamed namespace in the analyzer's source file rather than a private member. It reads only its arguments and no analyzer state, so keeping it out of the header avoids exposing an implementation detail.
 
 `RepositoryAnalyzer::analyze()` accepts its input by const reference and returns a separate vector, so analysis does not reorder or truncate the loaded dataset. `SortStrategy::sort()` intentionally accepts the internal result vector by mutable reference because sorting is the strategy's sole responsibility. Updated timestamps use the same GitHub ISO 8601 format, so descending string comparison produces descending chronological order for this project.
 
 | Requirement | Analysis design support |
 | --- | --- |
-| R6 | `matches_filters()` applies inclusive minimum stars and optional exact language matching. |
+| R6 | The analyzer's filter step applies inclusive minimum stars and optional exact language matching. |
 | R7 | The three `SortStrategy` implementations provide descending, deterministic runtime-selectable ordering. |
 | R8 | `analyze()` performs top-N truncation only after filtering and sorting and retains all values when fewer than N remain. |
 
@@ -322,7 +319,6 @@ classDiagram
 
     class RepositoryAnalyzer {
         +analyze(repositories, options, strategy) vector~Repository~
-        -matches_filters(repository, options) bool
     }
 
     class RepositoryReporter {

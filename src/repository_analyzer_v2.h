@@ -20,9 +20,4 @@ public:
         const std::vector<Repository>& repositories,
         const AnalysisOptions& options,
         const SortStrategy& sort_strategy) const;
-
-private:
-    bool matches_filters(
-        const Repository& repository,
-        const AnalysisOptions& options) const;
 };
