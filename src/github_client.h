@@ -1,12 +1,17 @@
 #pragma once
 
+#include "collection_options.h"
+#include "github_request.h"
+
 #include <optional>
 #include <string>
-
-#include "search_options.h"
+#include <string_view>
 
 class GitHubClient {
 public:
-    std::optional<std::string> search_repositories(const SearchOptions& options) const;
+    static GitHubRequest build_request(
+        const CollectionOptions& options,
+        std::optional<std::string_view> token);
 
+    std::string search(const CollectionOptions& options) const;
 };

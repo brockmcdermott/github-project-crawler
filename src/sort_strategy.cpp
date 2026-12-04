@@ -1,54 +1,44 @@
 #include "sort_strategy.h"
 
 #include <algorithm>
+#include <functional>
 
 namespace {
-//-----------------------------------------------------------------------------
-// Purpose: Orders repo list S.T when stable sorted again it naturally 
-// tie breaks by Name then Owner asc
-//-----------------------------------------------------------------------------
-void StableSortByNameAndOwner(std::vector<Repository>& repositories)
+
+template <typename PrimaryValue>
+void sort_descending(
+    std::vector<Repository>& repositories,
+    PrimaryValue primary_value)
 {
-    //Sort by least significant key first
-    std::stable_sort(repositories.begin(), repositories.end(), [](const Repository& a, const Repository& b)
-    {
-        return a.name<b.name;
-    });
-    std::stable_sort(repositories.begin(), repositories.end(), [](const Repository& a, const Repository& b)
-    {
-        return a.owner<b.owner;
-    });
-    //who cares if its sorting everything 3 times with lists of repositories this small it does not really matter
+    std::sort(
+        repositories.begin(),
+        repositories.end(),
+        [primary_value](const Repository& left, const Repository& right) {
+            const auto& left_value = std::invoke(primary_value, left);
+            const auto& right_value = std::invoke(primary_value, right);
+            if (left_value != right_value) {
+                return left_value > right_value;
+            }
+            if (left.owner != right.owner) {
+                return left.owner < right.owner;
+            }
+            return left.name < right.name;
+        });
 }
 
-} 
-//-----------------------------------------------------------------------------
-// Purpose: Sorts by respective criteria decending passed by reference and 
-// directly mutates repository list
-//-----------------------------------------------------------------------------
+} // namespace
+
 void StarsSortStrategy::sort(std::vector<Repository>& repositories) const
 {
-    StableSortByNameAndOwner(repositories);
-    std::stable_sort(repositories.begin(), repositories.end(), [](const Repository& a, const Repository& b)
-    {
-        return a.stars>b.stars;
-    });
+    sort_descending(repositories, &Repository::stars);
 }
 
 void ForksSortStrategy::sort(std::vector<Repository>& repositories) const
 {
-    StableSortByNameAndOwner(repositories);
-    std::stable_sort(repositories.begin(), repositories.end(), [](const Repository& a, const Repository& b)
-    {
-        return a.forks>b.forks;
-    });
+    sort_descending(repositories, &Repository::forks);
 }
 
 void UpdatedSortStrategy::sort(std::vector<Repository>& repositories) const
 {
-    StableSortByNameAndOwner(repositories);
-    std::stable_sort(repositories.begin(), repositories.end(), [](const Repository& a, const Repository& b)
-    {
-        return a.updated_at>b.updated_at;
-    });
+    sort_descending(repositories, &Repository::updated_at);
 }

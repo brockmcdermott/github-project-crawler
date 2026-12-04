@@ -122,6 +122,8 @@ void test_missing_value()
         "--top", "T2b: --top with no value is rejected");
     expect_throws<std::invalid_argument>([] { parse({"analyze", "--input", "--top", "3"}); },
         "--input", "T2b: an option followed by another option has no value");
+    expect_throws<std::invalid_argument>([] { parse({"analyze", "--language", "--bogus"}); },
+        "--language", "T2b: an unknown flag is not consumed as an option value");
 }
 
 void test_bad_min_stars()
@@ -132,6 +134,9 @@ void test_bad_min_stars()
         "--min-stars", "T2c: --min-stars -1 is rejected");
     expect_throws<std::invalid_argument>([] { parse({"analyze", "--min-stars", "12x"}); },
         "--min-stars", "T2c: --min-stars with trailing junk is rejected");
+    expect_throws<std::invalid_argument>(
+        [] { parse({"analyze", "--min-stars", "999999999999999999999999999999"}); },
+        "--min-stars", "T2c: --min-stars overflow is rejected with a named error");
 }
 
 void test_top_zero()

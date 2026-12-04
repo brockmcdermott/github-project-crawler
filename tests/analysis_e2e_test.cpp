@@ -1,10 +1,16 @@
+// T16 and T17: end-to-end checks against the production executable.
+
+#include "test_support.h"
+
 #include <nlohmann/json.hpp>
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -17,239 +23,239 @@
 #error "TEST_FIXTURE_DIR must be defined by CMake"
 #endif
 
+using namespace test_support;
+
 namespace {
 
-    namespace fs = std::filesystem;
-    using json = nlohmann::json;
+namespace fs = std::filesystem;
+using json = nlohmann::json;
 
-    int failures = 0;
-
-    void expect(bool condition, std::string_view message)
+class ScopedTempDirectory {
+public:
+    explicit ScopedTempDirectory(std::string_view label)
     {
-        if (!condition) {
-            std::cerr << "FAIL: " << message << '\n';
-            ++failures;
+        static std::size_t sequence = 0;
+        do {
+            path_ = fs::temp_directory_path()
+                / ("github_crawler_" + std::string(label) + "_"
+                    + std::to_string(::getpid()) + "_" + std::to_string(sequence++));
+        } while (fs::exists(path_));
+        fs::create_directories(path_);
+    }
+
+    ~ScopedTempDirectory()
+    {
+        std::error_code ignored;
+        fs::remove_all(path_, ignored);
+    }
+
+    const fs::path& path() const { return path_; }
+
+private:
+    fs::path path_;
+};
+
+std::string read_all(const fs::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    std::ostringstream contents;
+    contents << input.rdbuf();
+    return contents.str();
+}
+
+std::string shell_quote(std::string_view value)
+{
+    std::string quoted{"'"};
+    for (const char character : value) {
+        if (character == '\'') {
+            quoted += "'\"'\"'";
+        } else {
+            quoted += character;
         }
     }
+    quoted += '\'';
+    return quoted;
+}
 
-    struct RunResult {
-        int exit_code{};
-        std::string terminal;
-        json exported;
-        bool output_exists{};
-    };
+struct RunResult {
+    int exit_code{-1};
+    std::string out;
+    std::string err;
+};
 
-    std::string read_all(const fs::path& path)
-    {
-        std::ifstream in(path);
-        std::stringstream buffer;
-        buffer << in.rdbuf();
-        return buffer.str();
+RunResult run_crawler(
+    const fs::path& working_directory,
+    const std::vector<std::string>& arguments)
+{
+    const fs::path stdout_path = working_directory / "stdout.txt";
+    const fs::path stderr_path = working_directory / "stderr.txt";
+    fs::remove(stdout_path);
+    fs::remove(stderr_path);
+
+    std::string command = "cd " + shell_quote(working_directory.string())
+        + " && " + shell_quote(CRAWLER_EXE);
+    for (const std::string& argument : arguments) {
+        command += " " + shell_quote(argument);
     }
+    command += " > " + shell_quote(stdout_path.string())
+        + " 2> " + shell_quote(stderr_path.string());
 
-    RunResult run_analyze(const std::string& args, const fs::path& output)
-    {
-        const fs::path log = fs::temp_directory_path() / "analysis_e2e_terminal.txt";
-        fs::remove(output);
+    const int status = std::system(command.c_str());
 
-        const std::string command = std::string("\"") + CRAWLER_EXE + "\" analyze " + args +
-                                    " --output \"" + output.string() + "\" > \"" + log.string() +
-                                    "\" 2>&1";
-
-        RunResult result;
-        result.exit_code = std::system(command.c_str());
-        result.terminal = read_all(log);
-        result.output_exists = fs::exists(output);
-        if (result.output_exists) {
-            try {
-                result.exported = json::parse(read_all(output));
-            } catch (const json::exception&) {
-                result.exported = nullptr;
-            }
-        }
-        fs::remove(log);
-        return result;
+    RunResult result;
+    if (status != -1 && WIFEXITED(status)) {
+        result.exit_code = WEXITSTATUS(status);
     }
+    result.out = read_all(stdout_path);
+    result.err = read_all(stderr_path);
+    return result;
+}
 
-    std::string fixture_path()
-    {
-        return std::string(TEST_FIXTURE_DIR) + "/repositories.json";
-    }
-
-    std::vector<std::string> printed_ids(const std::string& terminal)
-    {
-        std::vector<std::string> ids;
-        std::istringstream lines(terminal);
-        std::string line;
-        while (std::getline(lines, line)) {
-            const auto first = line.find_first_not_of(' ');
-            if (first == std::string::npos || !std::isdigit(static_cast<unsigned char>(line[first]))) {
-                continue;
-            }
-            const auto dot = line.find(". ", first);
-            if (dot == std::string::npos) {
-                continue;
-            }
-            std::istringstream rest(line.substr(dot + 2));
-            std::string id;
-            rest >> id;
-            ids.push_back(id);
-        }
-        return ids;
-    }
-
-    std::vector<std::string> exported_ids(const json& array)
-    {
-        std::vector<std::string> ids;
-        for (const auto& item : array) {
-            ids.push_back(item.at("owner").get<std::string>() + "/" + item.at("name").get<std::string>());
-        }
-        return ids;
-    }
-
-    std::size_t selected_count_from_summary(const std::string& terminal)
-    {
-        const std::string label = "Repositories Selected: ";
-        const auto pos = terminal.find(label);
-        if (pos == std::string::npos) {
-            return static_cast<std::size_t>(-1);
-        }
-        return static_cast<std::size_t>(std::stoull(terminal.substr(pos + label.size())));
-    }
-
-    void test_terminal_matches_export()
-    {
-        const auto out = fs::temp_directory_path() / "analysis_e2e_selected.json";
-        const auto r = run_analyze("--input \"" + fixture_path() + "\" --sort stars --top 5", out);
-
-        expect(r.exit_code == 0, "analyze exits with 0 on the fixture");
-        expect(r.output_exists, "analyze writes the output file");
-        expect(r.exported.is_array(), "output file is a valid JSON array");
-        expect(!r.exported.empty() && r.exported.size() <= 5, "at most top N repositories are exported");
-
-        for (const auto& item : r.exported) {
-            for (const char* key : {"owner", "name", "description", "stars", "forks",
-                                    "language", "size", "updated_at", "url"}) {
-                expect(item.contains(key), "every exported object has all 9 fields");
-            }
+std::vector<std::string> printed_ids(const std::string& output)
+{
+    std::vector<std::string> ids;
+    std::istringstream lines(output);
+    std::string line;
+    while (std::getline(lines, line)) {
+        const std::size_t first = line.find_first_not_of(' ');
+        if (first == std::string::npos
+            || !std::isdigit(static_cast<unsigned char>(line[first]))) {
+            continue;
         }
 
-        expect(printed_ids(r.terminal) == exported_ids(r.exported),
-               "printed rows and exported array are the same repositories in the same order");
-        expect(selected_count_from_summary(r.terminal) == r.exported.size(),
-               "summary selected count equals exported array length");
-        expect(r.terminal.find("Repositories loaded: ") != std::string::npos,
-               "summary reports the loaded count");
-        fs::remove(out);
-    }
-
-    void test_sorted_descending_for_each_key()
-    {
-        const auto out = fs::temp_directory_path() / "analysis_e2e_sorted.json";
-        for (const std::string key : {"stars", "forks"}) {
-            const auto r = run_analyze("--input \"" + fixture_path() + "\" --sort " + key + " --top 100", out);
-            expect(r.exit_code == 0 && r.exported.is_array(), "sort run succeeds");
-            for (std::size_t i = 1; i < r.exported.size(); ++i) {
-                expect(r.exported[i - 1][key].get<std::uint64_t>() >= r.exported[i][key].get<std::uint64_t>(),
-                       "exported array is descending for the sort key");
-            }
-        }
-        const auto r = run_analyze("--input \"" + fixture_path() + "\" --sort updated --top 100", out);
-        for (std::size_t i = 1; i < r.exported.size(); ++i) {
-            expect(r.exported[i - 1]["updated_at"].get<std::string>() >= r.exported[i]["updated_at"].get<std::string>(),
-                   "updated sort is newest first");
-        }
-        fs::remove(out);
-    }
-
-    void test_filters_hold_in_output()
-    {
-        const auto out = fs::temp_directory_path() / "analysis_e2e_filtered.json";
-        const auto r = run_analyze("--input \"" + fixture_path() + "\" --min-stars 1000 --top 100", out);
-        expect(r.exit_code == 0, "min-stars run succeeds");
-        for (const auto& item : r.exported) {
-            expect(item["stars"].get<std::uint64_t>() >= 1000, "every exported repo meets min stars");
+        const std::size_t marker = line.find(". ", first);
+        if (marker == std::string::npos) {
+            continue;
         }
 
-        std::string language;
-        for (const auto& item : json::parse(read_all(fixture_path()))) {
-            if (!item["language"].get<std::string>().empty()) {
-                language = item["language"].get<std::string>();
-                break;
-            }
+        std::istringstream row(line.substr(marker + 2));
+        std::string id;
+        row >> id;
+        ids.push_back(id);
+    }
+    return ids;
+}
+
+std::vector<std::string> exported_ids(const json& repositories)
+{
+    std::vector<std::string> ids;
+    for (const json& repository : repositories) {
+        ids.push_back(
+            repository.at("owner").get<std::string>() + "/"
+            + repository.at("name").get<std::string>());
+    }
+    return ids;
+}
+
+void expect_all_fields(const json& repositories)
+{
+    for (const json& repository : repositories) {
+        for (const char* field : {
+                 "owner", "name", "description", "stars", "forks",
+                 "language", "size", "updated_at", "url"}) {
+            expect(repository.contains(field), "T16: every exported repository has all nine fields");
         }
-        if (!language.empty()) {
-            const auto lr = run_analyze("--input \"" + fixture_path() + "\" --language \"" + language + "\" --top 100", out);
-            expect(lr.exit_code == 0 && !lr.exported.empty(), "language run selects something");
-            for (const auto& item : lr.exported) {
-                expect(item["language"] == language, "every exported repo has the requested language");
-            }
-        }
-        fs::remove(out);
-    }
-
-    void test_zero_matches_exports_empty_array()
-    {
-        const auto out = fs::temp_directory_path() / "analysis_e2e_empty.json";
-        const auto r = run_analyze("--input \"" + fixture_path() + "\" --min-stars 999999999", out);
-        expect(r.exit_code == 0, "zero matches is not an error");
-        expect(r.exported.is_array() && r.exported.empty(), "zero matches exports []");
-        expect(selected_count_from_summary(r.terminal) == 0, "summary reports 0 selected");
-        fs::remove(out);
-    }
-
-    void test_bad_inputs_fail_cleanly()
-    {
-        const auto out = fs::temp_directory_path() / "analysis_e2e_bad.json";
-
-        const auto malformed = run_analyze("--input \"" + std::string(TEST_FIXTURE_DIR) + "/malformed.json\"", out);
-        expect(malformed.exit_code != 0, "malformed input fails");
-        expect(!malformed.output_exists, "malformed input writes no output file");
-
-        const auto missing = run_analyze("--input \"" + std::string(TEST_FIXTURE_DIR) + "/does_not_exist.json\"", out);
-        expect(missing.exit_code != 0, "missing input fails");
-
-        const auto bad_out = run_analyze("--input \"" + fixture_path() + "\"", "/nonexistent_dir_for_test/out.json");
-        expect(bad_out.exit_code != 0, "unwritable output path fails");
-    }
-
-    void test_exact_orders_on_fixture()
-    {
-        const auto out = fs::temp_directory_path() / "analysis_e2e_exact.json";
-        const std::string in = "--input \"" + fixture_path() + "\" ";
-
-        auto ids = [&](const std::string& args) {
-            const auto r = run_analyze(in + args, out);
-            expect(r.exit_code == 0, "exact-order run succeeds");
-            return exported_ids(r.exported);
-        };
-
-        using V = std::vector<std::string>;
-        expect(ids("--sort stars") == V{"alpha/cpp-tools", "beta/python-kit", "gamma/small-cpp"},
-               "stars order on fixture");
-        expect(ids("--sort forks") == V{"alpha/cpp-tools", "beta/python-kit", "gamma/small-cpp"},
-               "forks order on fixture");
-        expect(ids("--sort updated") == V{"beta/python-kit", "alpha/cpp-tools", "gamma/small-cpp"},
-               "updated order on fixture");
-        expect(ids("--min-stars 1000 --language C++") == V{"alpha/cpp-tools"},
-               "combined filters on fixture");
-        expect(ids("--sort stars --top 2") == V{"alpha/cpp-tools", "beta/python-kit"},
-               "top N truncates on fixture");
-        fs::remove(out);
     }
 }
 
+void test_t16_end_to_end_analysis_is_deterministic()
+{
+    ScopedTempDirectory temporary("t16");
+    const fs::path input_path = temporary.path() / "repositories.json";
+    const fs::path output_path = temporary.path() / "selected.json";
+    fs::copy_file(
+        fs::path(TEST_FIXTURE_DIR) / "repositories.json",
+        input_path,
+        fs::copy_options::overwrite_existing);
+
+    const std::vector<std::string> arguments{
+        "analyze",
+        "--input", input_path.string(),
+        "--min-stars", "5000",
+        "--language", "C++",
+        "--sort", "forks",
+        "--top", "5",
+        "--output", output_path.string(),
+    };
+
+    const RunResult first = run_crawler(temporary.path(), arguments);
+    expect(first.exit_code == 0, "T16: production analysis exits 0");
+    expect(first.err.empty(), "T16: successful analysis writes nothing to stderr");
+    expect(fs::exists(output_path), "T16: selected.json is created");
+
+    const json exported = json::parse(read_all(output_path));
+    expect(exported.is_array(), "T16: selected.json is a JSON array");
+    expect(exported.size() <= 5, "T16: at most five repositories are selected");
+    expect_all_fields(exported);
+
+    for (std::size_t index = 0; index < exported.size(); ++index) {
+        expect(exported[index].at("stars").get<std::uint64_t>() >= 5000,
+            "T16: every repository meets the inclusive star filter");
+        expect(exported[index].at("language") == "C++",
+            "T16: every repository matches the language filter");
+        if (index != 0) {
+            expect(
+                exported[index - 1].at("forks").get<std::uint64_t>()
+                    >= exported[index].at("forks").get<std::uint64_t>(),
+                "T16: repositories are sorted by forks descending");
+        }
+    }
+
+    expect(
+        printed_ids(first.out) == exported_ids(exported),
+        "T16: printed and exported repositories match in order");
+    expect(contains(first.out, "Repositories loaded: 3"),
+        "T16: summary reports the loaded count");
+    expect(contains(first.out, "Repositories Selected: 1"),
+        "T16: summary reports the selected count");
+
+    const std::string first_bytes = read_all(output_path);
+    const RunResult second = run_crawler(temporary.path(), arguments);
+    expect(second.exit_code == 0, "T16: repeated production analysis exits 0");
+    expect(second.err.empty(), "T16: repeated analysis writes nothing to stderr");
+    expect(read_all(output_path) == first_bytes,
+        "T16: repeated analysis produces byte-identical JSON");
+    expect(second.out == first.out,
+        "T16: repeated analysis produces deterministic terminal output");
+}
+
+void test_t17_failures_create_no_results()
+{
+    ScopedTempDirectory temporary("t17");
+    const fs::path selected_path = temporary.path() / "selected.json";
+    const fs::path repositories_path = temporary.path() / "repositories.json";
+    const fs::path missing_path = temporary.path() / "missing.json";
+
+    const RunResult missing = run_crawler(
+        temporary.path(),
+        {"analyze", "--input", missing_path.string()});
+    expect(missing.exit_code == 1, "T17: missing input exits 1");
+    expect(missing.out.empty(), "T17: missing input writes nothing to stdout");
+    expect(contains(missing.err, missing_path.string()),
+        "T17: missing-input error names the path");
+    expect(!fs::exists(selected_path) && !fs::exists(repositories_path),
+        "T17: missing input creates no result files");
+
+    const RunResult unknown = run_crawler(
+        temporary.path(),
+        {"analyze", "--unknown"});
+    expect(unknown.exit_code == 1, "T17: unknown option exits 1");
+    expect(unknown.out.empty(), "T17: unknown option writes nothing to stdout");
+    expect(contains(unknown.err, "--unknown"),
+        "T17: parse error names the unknown option");
+    expect(!fs::exists(selected_path) && !fs::exists(repositories_path),
+        "T17: unknown option creates no result files");
+}
+
+} // namespace
+
 int main()
 {
-    test_terminal_matches_export();
-    test_sorted_descending_for_each_key();
-    test_filters_hold_in_output();
-    test_zero_matches_exports_empty_array();
-    test_bad_inputs_fail_cleanly();
-    test_exact_orders_on_fixture();
-
-    if (failures == 0) {
-        std::cout << "All analysis end-to-end tests passed.\n";
-    }
-    return failures == 0 ? 0 : 1;
+    run_test(
+        "test_t16_end_to_end_analysis_is_deterministic",
+        test_t16_end_to_end_analysis_is_deterministic);
+    run_test(
+        "test_t17_failures_create_no_results",
+        test_t17_failures_create_no_results);
+    return finish("analysis end-to-end");
 }

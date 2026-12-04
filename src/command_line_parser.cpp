@@ -1,184 +1,165 @@
 #include "command_line_parser.h"
 
-#include <algorithm>
-#include <cctype>
+#include <array>
+#include <charconv>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <utility>
 
 namespace {
-//-----------------------------------------------------------------------------
-// Purpose: Returns true if a given argument index exists and is not a flag and correct type
-// to validate arguments before putting them into fields
-//-----------------------------------------------------------------------------
-enum Type { INT, STR, KEY, FIL };
-bool validate(const std::vector<std::string_view>& arguments, size_t index, Type type)
+
+enum class AnalysisOption : std::size_t {
+    input,
+    output,
+    min_stars,
+    language,
+    sort,
+    top,
+    count,
+};
+
+using SeenOptions =
+    std::array<bool, static_cast<std::size_t>(AnalysisOption::count)>;
+
+void mark_once(
+    SeenOptions& seen,
+    AnalysisOption option,
+    std::string_view option_name)
 {
-    std::size_t size = arguments.size();
-    if (index >= size)
-        return false;
-    std::string argument(arguments.at(index));
+    bool& was_seen = seen.at(static_cast<std::size_t>(option));
+    if (was_seen) {
+        throw std::invalid_argument(
+            "analysis option repeated: " + std::string(option_name));
+    }
+    was_seen = true;
+}
 
-    if (argument == "--input" || argument == "--output" || argument == "--min-stars"
-        || argument == "--language" || argument == "--sort" || argument == "--top"
-        || argument == "-h" || argument == "--help")
-        return false;
-    // has to match a specific command to return false otherwise if you for some reason named a file
-    // --something.json a more elegant detector would reject it even if its valid.
-
-    switch (type) {
-    case INT:
-        if (argument.empty() || !std::all_of(argument.begin(), argument.end(), [](unsigned char c) {
-                return std::isdigit(c);
-            }))
-            return false;
-        break;
-    case KEY: // already a valid string but needs to be one of these specific ones
-        if (!(argument == "stars" || argument == "forks" || argument == "updated"))
-            throw std::invalid_argument(argument + " is not a valid sorting key for --sort");
-        break;
-    // STR is always type-wise correct as input is a string so no case
-    case STR:
-        break;
-    // Just make sure the file is not empty
-    case FIL:
-        if (argument == "")
-            return false;
-        break;
+std::string_view require_value(
+    const std::vector<std::string_view>& arguments,
+    std::size_t& index,
+    std::string_view option_name)
+{
+    if (index + 1 >= arguments.size()) {
+        throw std::invalid_argument(
+            "missing value for " + std::string(option_name));
     }
 
-    return true;
+    const std::string_view value = arguments[++index];
+    if (value.empty() || value == "-h" || value.starts_with("--")) {
+        throw std::invalid_argument(
+            "missing value for " + std::string(option_name));
+    }
+    return value;
 }
-inline void noarg(std::string command)
+
+std::uint64_t parse_unsigned(
+    std::string_view value,
+    std::string_view option_name)
 {
-    throw std::invalid_argument("expected argument after " + command);
+    std::uint64_t parsed{};
+    const char* const begin = value.data();
+    const char* const end = begin + value.size();
+    const auto result = std::from_chars(begin, end, parsed);
+
+    if (value.empty() || result.ec != std::errc{} || result.ptr != end) {
+        throw std::invalid_argument(
+            std::string(option_name) + " must be a non-negative whole number");
+    }
+    return parsed;
 }
-inline void usedarg(std::string command)
+
+std::size_t parse_top(std::string_view value)
 {
-    throw std::invalid_argument("parameter repeated " + command);
-}
+    const std::uint64_t parsed = parse_unsigned(value, "--top");
+    if (parsed == 0) {
+        throw std::invalid_argument("--top must be greater than zero");
+    }
+    if (parsed > std::numeric_limits<std::size_t>::max()) {
+        throw std::invalid_argument("--top is too large for this system");
+    }
+    return static_cast<std::size_t>(parsed);
 }
 
-//-----------------------------------------------------------------------------
-// Purpose: Takes arbitrary CLI input, parses it either as an analysis or
-// collections and places either analysisOptions or collectionOptions into
-// returned ParsedCommand in a struct
-// thows errors on invalid input
-// outputs: ParsedCommand{options}
-//-----------------------------------------------------------------------------
-ParsedCommand CommandLineParser::parse(const std::vector<std::string_view>& arguments) const
+bool is_sort_key(std::string_view value)
 {
-    if (arguments.empty())
-        return {};
-    ParsedCommand result;
-    if (arguments.front() == "analyze") {
-        enum Args { INPUT, OUTPUT, MINSTAR, LANGUAGE, SORT, TOP, COUNT };
-        bool used[COUNT] {}; // array to keep track of which arguments have been used before
-                             // simplest solution I could think of.
-        AnalysisOptions options;
-        for (size_t i = 1; i < arguments.size(); i += 2) {
-            std::string_view argument = arguments.at(i);
-            // the amount of args too small for me to bother abstracting this as a template 
-            // function
-            if (argument == "--input") {
-                if (validate(arguments, i + 1, FIL)) {
-                    if (used[INPUT])
-                        usedarg("--input");
-                    options.input_path = arguments.at(i + 1);
-                    used[INPUT] = true;
-                } else
-                    noarg("--input");
-            }
+    return value == "stars" || value == "forks" || value == "updated";
+}
 
-            else if (argument == "--output") {
-                if (validate(arguments, i + 1, FIL)) {
-                    if (used[OUTPUT])
-                        usedarg("--output");
-                    options.output_path = arguments.at(i + 1);
-                    used[OUTPUT] = true;
-                } else
-                    noarg("--output");
-            }
+constexpr std::string_view program_name{"github_project_crawler"};
 
-            else if (argument == "--min-stars") {
-                if (validate(arguments, i + 1, INT)) {
-                    if (used[MINSTAR])
-                        usedarg("--min-stars");
-                    options.min_stars = std::stoull(std::string(arguments.at(i + 1)));
-                    used[MINSTAR] = true;
-                } else
-                    noarg("--min-stars");
-            }
+} // namespace
 
-            else if (argument == "--language") {
-                if (validate(arguments, i + 1, STR)) {
-                    if (used[LANGUAGE])
-                        usedarg("--language");
-                    options.language = arguments.at(i + 1);
-                    used[LANGUAGE] = true;
-                } else
-                    noarg("--language");
-            }
-
-            else if (argument == "--sort") {
-                if (validate(arguments, i + 1, KEY)) {
-                    if (used[SORT])
-                        usedarg("--sort");
-                    options.sort_key = arguments.at(i + 1);
-                    used[SORT] = true;
-                } else
-                    noarg("--sort");
-            }
-
-            else if (argument == "--top") {
-                if (validate(arguments, i + 1, INT)) {
-                    if (used[TOP])
-                        usedarg("--top");
-                    options.top_n = std::stoull(std::string(arguments.at(i + 1)));
-                    if (options.top_n < 1)
-                        throw std::invalid_argument("--top: top_n must be a natural number");
-                    used[TOP] = true;
-                } else
-                    noarg("--top");
-            }
-
-            else if (argument == "--help" || argument == "-h") {
-                result.show_help = true;
-                return result;
-            }
-
-            else
-                throw std::invalid_argument(std::string(argument) + " is not a valid argument");
-        }
-        result = ParsedCommand { options };
+ParsedCommand CommandLineParser::parse(
+    const std::vector<std::string_view>& arguments) const
+{
+    if (arguments.empty()) {
+        return ParsedCommand{CollectionOptions{}, false};
     }
 
-    else {
-
-        std::string_view argument = arguments.front();
-        if (argument == "-h" || argument == "--help") {
-            result.show_help = true;
-            return result;
+    if (arguments.front() != "analyze") {
+        if (arguments.front() == "-h" || arguments.front() == "--help") {
+            return ParsedCommand{CollectionOptions{}, true};
         }
-        if (argument.empty())
+        if (arguments.front().empty()) {
             throw std::invalid_argument("search query cannot be empty");
-        if (arguments.size() > 1)
+        }
+        if (arguments.size() > 1) {
             throw std::invalid_argument(
                 "expected at most one search query; wrap queries containing spaces in quotes");
+        }
+
         CollectionOptions options;
-        options.query = argument;
-        result = ParsedCommand { options };
+        options.query = arguments.front();
+        return ParsedCommand{std::move(options), false};
     }
 
-    return result;
+    AnalysisOptions options;
+    SeenOptions seen{};
+
+    for (std::size_t index = 1; index < arguments.size(); ++index) {
+        const std::string_view argument = arguments[index];
+
+        if (argument == "-h" || argument == "--help") {
+            return ParsedCommand{std::move(options), true};
+        }
+        if (argument == "--input") {
+            mark_once(seen, AnalysisOption::input, argument);
+            options.input_path = require_value(arguments, index, argument);
+        } else if (argument == "--output") {
+            mark_once(seen, AnalysisOption::output, argument);
+            options.output_path = require_value(arguments, index, argument);
+        } else if (argument == "--min-stars") {
+            mark_once(seen, AnalysisOption::min_stars, argument);
+            options.min_stars = parse_unsigned(
+                require_value(arguments, index, argument), argument);
+        } else if (argument == "--language") {
+            mark_once(seen, AnalysisOption::language, argument);
+            options.language = require_value(arguments, index, argument);
+        } else if (argument == "--sort") {
+            mark_once(seen, AnalysisOption::sort, argument);
+            const std::string_view value =
+                require_value(arguments, index, argument);
+            if (!is_sort_key(value)) {
+                throw std::invalid_argument(
+                    "--sort must be one of: stars, forks, updated");
+            }
+            options.sort_key = value;
+        } else if (argument == "--top") {
+            mark_once(seen, AnalysisOption::top, argument);
+            options.top_n = parse_top(
+                require_value(arguments, index, argument));
+        } else {
+            throw std::invalid_argument(
+                "unknown analysis option: " + std::string(argument));
+        }
+    }
+
+    return ParsedCommand{std::move(options), false};
 }
 
-//-----------------------------------------------------------------------------
-// Purpose: Returns usage string
-//-----------------------------------------------------------------------------
-namespace {
-constexpr std::string_view program_name { "github_project_crawler" };
-} // never given argv[0] so just going to make it a constant as if its a real cli tool that name
-  // should be known at compile time anyways
 std::string CommandLineParser::usage() const
 {
     const std::string name(program_name);

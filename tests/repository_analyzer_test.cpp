@@ -1,171 +1,149 @@
-#include "repository.h"
-#include "repository_analyzer.h"
+// T9 (R6) filtering and T11 (R8) top N for RepositoryAnalyzer. See design.md §3.
+// Uses sample set S from sample_set.h; S is loaded in the order
+// alpha, beta, gamma, delta, epsilon, zeta.
 
+#include "repository_analyzer.h"
+#include "sample_set.h"
+#include "test_support.h"
+
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
-#include <iostream>
-#include <stdexcept>
 #include <string>
-#include <string_view>
 #include <vector>
+
+using namespace test_support;
 
 namespace {
 
-    int failures = 0;
+const RepositoryAnalyzer analyzer;
+const StarsSortStrategy by_stars;
 
-    void expect(bool condition, std::string_view message)
+AnalysisOptions options_with(std::uint64_t min_stars, std::string language, std::size_t top_n = 100)
+{
+    AnalysisOptions options;
+    options.min_stars = min_stars;
+    options.language = std::move(language);
+    options.top_n = top_n;
+    return options;
+}
+
+// Records what it was asked to sort, then reverses it. Lets the tests see
+// exactly when sorting happens relative to filtering and top N.
+class RecordingStrategy final : public SortStrategy {
+public:
+    void sort(std::vector<Repository>& repositories) const override
     {
-        if (!condition) {
-            std::cerr << "FAIL: " << message << '\n';
-            ++failures;
-        }
+        ++calls;
+        received = repositories;
+        std::reverse(repositories.begin(), repositories.end());
     }
 
-    Repository make_repo(const std::string& owner, const std::string& name,
-                         std::uint64_t stars, std::uint64_t forks,
-                         const std::string& updated_at)
-    {
-        Repository r;
-        r.owner = owner;
-        r.name = name;
-        r.stars = stars;
-        r.forks = forks;
-        r.updated_at = updated_at;
-        return r;
-    }
+    mutable int calls = 0;
+    mutable std::vector<Repository> received;
+};
 
-    std::vector<std::string> names(const std::vector<Repository>& rows)
-    {
-        std::vector<std::string> result;
-        for (const Repository& r : rows) {
-            result.push_back(r.owner + "/" + r.name);
-        }
-        return result;
-    }
+// ---- T9: filtering ----
 
-    void test_sort_by_stars_with_ties()
-    {
-        std::vector<Repository> rows{
-            make_repo("b", "x", 100, 0, ""),
-            make_repo("a", "z", 100, 0, ""),
-            make_repo("a", "y", 100, 0, ""),
-            make_repo("c", "w", 500, 0, ""),
-        };
+void test_min_stars_is_inclusive()
+{
+    expect_names(analyzer.analyze(sample_set(), options_with(5000, ""), by_stars),
+        {"delta/rust", "alpha/cpp-a", "beta/cpp-b", "epsilon/no-lang"},
+        "T9a: 5000-star repositories kept, 4999 excluded, empty language allowed");
+}
 
-        sort_repositories(rows, "stars");
+void test_language_is_exact_match()
+{
+    expect_names(analyzer.analyze(sample_set(), options_with(0, "C++"), by_stars),
+        {"alpha/cpp-a", "beta/cpp-b", "gamma/cpp-below"},
+        "T9b: only exact C++ matches are kept");
+}
 
-        const std::vector<std::string> expected{"c/w", "a/y", "a/z", "b/x"};
-        expect(names(rows) == expected, "stars sort is descending with owner/name tie-breaks");
-    }
+void test_both_filters_together()
+{
+    expect_names(analyzer.analyze(sample_set(), options_with(5000, "C++"), by_stars),
+        {"alpha/cpp-a", "beta/cpp-b"},
+        "T9c: only repositories passing both filters");
+}
 
-    void test_sort_by_forks_with_ties()
-    {
-        std::vector<Repository> rows{
-            make_repo("b", "x", 0, 20, ""),
-            make_repo("a", "y", 0, 20, ""),
-            make_repo("c", "z", 0, 90, ""),
-        };
+void test_language_is_case_sensitive()
+{
+    expect(analyzer.analyze(sample_set(), options_with(0, "c++"), by_stars).empty(),
+        "T9d: \"c++\" does not match \"C++\"");
+}
 
-        sort_repositories(rows, "forks");
+void test_no_matches_is_empty_not_error()
+{
+    expect(analyzer.analyze(sample_set(), options_with(1000000, ""), by_stars).empty(),
+        "T9e: a threshold nobody meets returns an empty vector");
+}
 
-        const std::vector<std::string> expected{"c/z", "a/y", "b/x"};
-        expect(names(rows) == expected, "forks sort is descending with owner tie-break");
-    }
+// ---- T11: top N ----
 
-    void test_sort_by_updated_with_ties()
-    {
-        std::vector<Repository> rows{
-            make_repo("a", "old", 0, 0, "2026-01-05T10:00:00Z"),
-            make_repo("b", "same", 0, 0, "2026-09-30T09:12:00Z"),
-            make_repo("a", "same", 0, 0, "2026-09-30T09:12:00Z"),
-            make_repo("c", "mid", 0, 0, "2026-09-28T14:20:00Z"),
-        };
+void test_top_n_fewer_equal_more()
+{
+    // min 4999 leaves five: delta, alpha, beta, epsilon, gamma (by stars)
+    expect_names(analyzer.analyze(sample_set(), options_with(4999, "", 3), by_stars),
+        {"delta/rust", "alpha/cpp-a", "beta/cpp-b"},
+        "T11: N=3 returns the first three sorted values");
+    expect(analyzer.analyze(sample_set(), options_with(4999, "", 5), by_stars).size() == 5,
+        "T11: N=5 returns all five");
+    expect(analyzer.analyze(sample_set(), options_with(4999, "", 8), by_stars).size() == 5,
+        "T11: N=8 returns all five without padding");
+}
 
-        sort_repositories(rows, "updated");
+void test_top_n_on_empty_input()
+{
+    expect(analyzer.analyze({}, options_with(0, "", 10), by_stars).empty(),
+        "T11: empty input returns empty output");
+}
 
-        const std::vector<std::string> expected{"a/same", "b/same", "c/mid", "a/old"};
-        expect(names(rows) == expected, "updated sort is newest-first with owner tie-break");
-    }
+void test_top_n_happens_after_sort()
+{
+    // The first three *loaded* are alpha, beta, gamma; the three highest are
+    // delta, alpha, beta.
+    expect_names(analyzer.analyze(sample_set(), options_with(0, "", 3), by_stars),
+        {"delta/rust", "alpha/cpp-a", "beta/cpp-b"},
+        "T11: top N keeps the highest values, not the first loaded");
+}
 
-    void test_sort_rejects_unknown_key()
-    {
-        std::vector<Repository> rows{make_repo("a", "x", 1, 1, "")};
-        try {
-            sort_repositories(rows, "star");
-            expect(false, "unknown sort key throws");
-        } catch (const std::invalid_argument&) {
-        }
-    }
-    void test_top_n_truncates()
-    {
-        std::vector<Repository> rows{
-            make_repo("a", "1", 50, 0, ""),
-            make_repo("a", "2", 40, 0, ""),
-            make_repo("a", "3", 30, 0, ""),
-            make_repo("a", "4", 20, 0, ""),
-        };
+// ---- Delegation and ordering of the three steps ----
 
-        select_top_n(rows, 2);
+void test_strategy_sees_filtered_values_and_top_n_comes_last()
+{
+    const RecordingStrategy strategy;
+    const auto result = analyzer.analyze(sample_set(), options_with(5000, "", 2), strategy);
 
-        const std::vector<std::string> expected{"a/1", "a/2"};
-        expect(names(rows) == expected, "top-N keeps exactly the first N");
-    }
+    expect(strategy.calls == 1, "strategy is called exactly once");
+    expect_names(strategy.received,
+        {"alpha/cpp-a", "beta/cpp-b", "delta/rust", "epsilon/no-lang"},
+        "strategy receives the filtered values (filter before sort), not truncated yet");
+    expect_names(result, {"epsilon/no-lang", "delta/rust"},
+        "top N is taken from the strategy's output (sort before top N)");
+}
 
-    void test_top_n_fewer_than_n()
-    {
-        std::vector<Repository> rows{
-            make_repo("a", "1", 50, 0, ""),
-            make_repo("a", "2", 40, 0, ""),
-        };
+void test_input_is_not_modified()
+{
+    const auto loaded = sample_set();
+    const auto before = names(loaded);
+    analyzer.analyze(loaded, options_with(5000, "", 2), by_stars);
+    expect(names(loaded) == before, "analyze leaves the loaded vector untouched");
+}
 
-        select_top_n(rows, 10);
-
-        expect(rows.size() == 2, "top-N keeps all rows when fewer than N remain");
-    }
-
-    void test_empty_input()
-    {
-        std::vector<Repository> rows;
-
-        sort_repositories(rows, "stars");
-        select_top_n(rows, 5);
-
-        expect(rows.empty(), "empty input stays empty");
-    }
-
-    void test_metadata_unchanged()
-    {
-        Repository original = make_repo("owner", "repo", 7, 3, "2026-09-30T09:12:00Z");
-        original.description = "desc";
-        original.language = "C++";
-        original.size = 1234;
-        original.url = "https://github.com/owner/repo";
-
-        std::vector<Repository> rows{original, make_repo("z", "z", 1, 1, "")};
-        sort_repositories(rows, "stars");
-
-        const Repository& r = rows.front();
-        expect(r.owner == "owner" && r.name == "repo" && r.description == "desc" &&
-               r.stars == 7 && r.forks == 3 && r.language == "C++" && r.size == 1234 &&
-               r.updated_at == "2026-09-30T09:12:00Z" &&
-               r.url == "https://github.com/owner/repo",
-               "sorting does not change repository metadata");
-    }
 } // namespace
 
 int main()
 {
-    test_sort_by_stars_with_ties();
-    test_sort_by_forks_with_ties();
-    test_sort_by_updated_with_ties();
-    test_sort_rejects_unknown_key();
-    test_top_n_truncates();
-    test_top_n_fewer_than_n();
-    test_empty_input();
-    test_metadata_unchanged();
-
-    if (failures == 0) {
-        std::cout << "All repository analyzer tests passed.\n";
-    }
-
-    return failures == 0 ? 0 : 1;
+    run_test("test_min_stars_is_inclusive", test_min_stars_is_inclusive);
+    run_test("test_language_is_exact_match", test_language_is_exact_match);
+    run_test("test_both_filters_together", test_both_filters_together);
+    run_test("test_language_is_case_sensitive", test_language_is_case_sensitive);
+    run_test("test_no_matches_is_empty_not_error", test_no_matches_is_empty_not_error);
+    run_test("test_top_n_fewer_equal_more", test_top_n_fewer_equal_more);
+    run_test("test_top_n_on_empty_input", test_top_n_on_empty_input);
+    run_test("test_top_n_happens_after_sort", test_top_n_happens_after_sort);
+    run_test("test_strategy_sees_filtered_values_and_top_n_comes_last",
+        test_strategy_sees_filtered_values_and_top_n_comes_last);
+    run_test("test_input_is_not_modified", test_input_is_not_modified);
+    return finish("repository analyzer");
 }
