@@ -346,8 +346,14 @@ if(BUILD_TESTING)
     add_crawler_test(repository_reporter tests/repository_reporter_test.cpp)
     target_link_libraries(repository_reporter_tests PRIVATE crawler_tree_cd)
 
-    add_crawler_test(crawler_application tests/crawler_application_test.cpp)
+    add_crawler_test(crawler_application
+            tests/crawler_application_test.cpp
+            src/repository_json_codec.cpp
+            src/json_repository_exporter.cpp
+    )
     target_link_libraries(crawler_application_tests PRIVATE crawler_tree_cd)
-
+    target_compile_definitions(crawler_application_tests PRIVATE
+            TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+    )
     # --- Integration ---
 endif()

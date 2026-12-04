@@ -2,20 +2,34 @@
 // T3, T4, T8 through run(), T12, T13 and T14(a). Everything uses the fakes in
 // fakes.h: no network, no files.
 //
-// The parts of T12/T13/T14 that need the real JsonRepositoryExporter (Tree B)
-// belong to Integration, along with T15-T17.
+// T15 (Integration) is below, using the real RepositoryJsonCodec and
+// JsonRepositoryExporter (Tree B) together with a fake IRepositorySource, so
+// it does touch the filesystem (a temporary directory, removed afterward).
+// T16/T17 live in tests/analysis_e2e_test.cpp against the built executable.
 
 #include "crawler_application.h"
 #include "fakes.h"
+#include "json_repository_exporter.h"
+#include "repository_json_codec.h"
 #include "sample_set.h"
 #include "test_support.h"
 
+#include <cctype>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
+
+#include <unistd.h>
+
+#ifndef TEST_FIXTURE_DIR
+#error "TEST_FIXTURE_DIR must be defined by CMake"
+#endif
 
 using namespace test_support;
 
@@ -212,6 +226,128 @@ void test_analysis_export_failure()
     expect(!contains(h.out.str(), "Exported"), "T14a: no success message after a failed export");
 }
 
+// ---- T15: collection workflow integration (real exporter, fake source) ----
+
+// Tiles the small saved fixture up to 100 distinct repositories by cycling
+// through its rows and tagging owner/name with an index, so this stays
+// "derived from a saved fixture" rather than hand-authored.
+std::vector<Repository> hundred_repositories_from_fixture()
+{
+    const RepositoryJsonCodec codec;
+    const std::filesystem::path fixture_path = std::filesystem::path(TEST_FIXTURE_DIR) / "repositories.json";
+    const std::vector<Repository> base = codec.read(fixture_path);
+    expect(!base.empty(), "T15 setup: fixture has at least one repository");
+
+    std::vector<Repository> hundred;
+    hundred.reserve(100);
+    for (std::size_t i = 0; i < 100; ++i) {
+        Repository repository = base[i % base.size()];
+        repository.owner += "-" + std::to_string(i);
+        hundred.push_back(repository);
+    }
+    return hundred;
+}
+
+// A temporary directory this process can chdir into, removed on destruction.
+// JsonRepositoryExporter and the collection workflow both use relative paths
+// (repositories.json), so running inside an isolated directory keeps this
+// test from touching (or being confused by) the real working directory.
+class ScopedTempDirectory {
+public:
+    ScopedTempDirectory()
+        : path_(std::filesystem::temp_directory_path() / "crawler_t15_XXXXXX_dir")
+        , previous_(std::filesystem::current_path())
+    {
+        // Make a unique directory name without relying on mkdtemp's exact signature.
+        std::size_t suffix = 0;
+        std::filesystem::path candidate;
+        do {
+            candidate = std::filesystem::temp_directory_path()
+                / ("crawler_t15_" + std::to_string(::getpid()) + "_" + std::to_string(suffix++));
+        } while (std::filesystem::exists(candidate));
+        path_ = candidate;
+        std::filesystem::create_directories(path_);
+        std::filesystem::current_path(path_);
+    }
+
+    ~ScopedTempDirectory()
+    {
+        std::error_code ignored;
+        std::filesystem::current_path(previous_, ignored);
+        std::filesystem::remove_all(path_, ignored);
+    }
+
+    const std::filesystem::path& path() const { return path_; }
+
+private:
+    std::filesystem::path path_;
+    std::filesystem::path previous_;
+};
+
+void test_t15_collection_workflow_integration()
+{
+    ScopedTempDirectory temp_directory;
+    RepositoryJsonCodec codec;
+
+    SourceScript script;
+    script.repositories = hundred_repositories_from_fixture();
+    std::ostringstream out;
+    std::ostringstream err;
+    CrawlerApplication first_app(
+        fake_factory(script), std::make_unique<JsonRepositoryExporter>(codec), out, err);
+
+    expect(first_app.run({}) == 0, "T15: first run exits 0");
+
+    const std::filesystem::path saved_path = temp_directory.path() / "repositories.json";
+    expect(std::filesystem::exists(saved_path), "T15: repositories.json exists after the first run");
+
+    const std::vector<Repository> saved = codec.read(saved_path);
+    expect(saved.size() == 100, "T15: repositories.json has 100 objects");
+    expect(names(saved) == names(script.repositories),
+        "T15: saved file matches the printed/source order");
+
+    std::size_t printed_rows = 0;
+    {
+        std::istringstream lines(out.str());
+        std::string line;
+        while (std::getline(lines, line)) {
+            const auto first = line.find_first_not_of(' ');
+            if (first != std::string::npos && std::isdigit(static_cast<unsigned char>(line[first]))) {
+                ++printed_rows;
+            }
+        }
+    }
+    expect(printed_rows == 100, "T15: 100 rows are printed");
+
+    // Capture the file's exact bytes, then force a second, failing run and
+    // confirm the file on disk is untouched.
+    std::string before;
+    {
+        std::ifstream in(saved_path, std::ios::binary);
+        std::ostringstream buffer;
+        buffer << in.rdbuf();
+        before = buffer.str();
+    }
+
+    SourceScript failing_script;
+    failing_script.error = "GitHub request failed: connection refused";
+    std::ostringstream out2;
+    std::ostringstream err2;
+    CrawlerApplication second_app(
+        fake_factory(failing_script), std::make_unique<JsonRepositoryExporter>(codec), out2, err2);
+
+    expect(second_app.run({}) == 1, "T15: second, failing run exits 1");
+
+    std::string after;
+    {
+        std::ifstream in(saved_path, std::ios::binary);
+        std::ostringstream buffer;
+        buffer << in.rdbuf();
+        after = buffer.str();
+    }
+    expect(before == after, "T15: a failing second run leaves repositories.json byte-for-byte unchanged");
+}
+
 } // namespace
 
 int main()
@@ -229,5 +365,6 @@ int main()
     run_test("test_analysis_selects_strategy_from_sort_key", test_analysis_selects_strategy_from_sort_key);
     run_test("test_analysis_empty_selection_still_succeeds", test_analysis_empty_selection_still_succeeds);
     run_test("test_analysis_export_failure", test_analysis_export_failure);
+    run_test("test_t15_collection_workflow_integration", test_t15_collection_workflow_integration);
     return finish("crawler application");
 }
