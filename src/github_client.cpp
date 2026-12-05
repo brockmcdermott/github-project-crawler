@@ -1,44 +1,65 @@
 #include "github_client.h"
 
 #include <cstdlib>
-#include <iostream>
+#include <stdexcept>
 
 #include <httplib.h>
 
-std::optional<std::string> GitHubClient::search_repositories(const SearchOptions& options) const {
+GitHubRequest GitHubClient::build_request(
+    const CollectionOptions& options,
+    std::optional<std::string_view> token)
+{
+    GitHubRequest request;
+    request.target = "/search/repositories?q="
+        + httplib::encode_uri_component(options.query)
+        + "&per_page=" + std::to_string(options.count)
+        + "&sort=stars&order=desc";
+
+    request.headers = {
+        {"Accept", "application/vnd.github+json"},
+        {"X-GitHub-Api-Version", "2026-03-10"},
+        {"User-Agent", "cs3460-github-project-crawler"},
+    };
+
+    if (token.has_value()) {
+        request.headers.emplace(
+            "Authorization",
+            "Bearer " + std::string(*token));
+    }
+
+    return request;
+}
+
+std::string GitHubClient::search(const CollectionOptions& options) const
+{
+    std::optional<std::string_view> token;
+    if (const char* environment_token = std::getenv("GITHUB_TOKEN");
+        environment_token != nullptr && environment_token[0] != '\0') {
+        token = environment_token;
+    }
+
+    const GitHubRequest request = build_request(options, token);
+
     httplib::Client client("https://api.github.com");
     client.set_follow_location(true);
     client.set_connection_timeout(10);
     client.set_read_timeout(20);
 
-    std::string path = "/search/repositories?q=" + httplib::encode_uri_component(options.query) + "&per_page=" + std::to_string(options.count);
-    if (!options.sort.empty()) {
-        path += "&sort=" + options.sort;
-    }
-    if (!options.order.empty()) {
-        path += "&order=" + options.order;
+    httplib::Headers headers;
+    for (const auto& [name, value] : request.headers) {
+        headers.emplace(name, value);
     }
 
-    httplib::Headers headers{
-    {"Accept", "application/vnd.github+json"},
-    {"X-GitHub-Api-Version", "2026-03-10"},
-    {"User-Agent", "cs3460-github-project-crawler"},
-    };
-
-    if (const char* token = std::getenv("GITHUB_TOKEN")) {
-        headers.emplace("Authorization", std::string("Bearer ") + token);
-    }
-
-    httplib::Result result = client.Get(path, headers);
-
+    const httplib::Result result = client.Get(request.target, headers);
     if (!result) {
-        std::cerr << "Error: request to GitHub failed: " << httplib::to_string(result.error()) << '\n';
-        return std::nullopt;
+        throw std::runtime_error(
+            "GitHub request failed: " + httplib::to_string(result.error()));
     }
 
     if (result->status != 200) {
-        std::cerr << "Error: Github API returned HTTP " << result->status << '\n' << result->body << '\n';
-        return std::nullopt;
+        throw std::runtime_error(
+            "GitHub API returned " + std::to_string(result->status)
+            + ": " + result->body);
     }
 
     return result->body;

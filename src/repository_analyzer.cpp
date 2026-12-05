@@ -1,52 +1,38 @@
 #include "repository_analyzer.h"
 
 #include <algorithm>
-#include <stdexcept>
+#include <iterator>
 
-bool compare_by_stars(const Repository& a, const Repository& b) {
-    if (a.stars != b.stars) {
-        return a.stars > b.stars;
-    }
-    if (a.owner != b.owner) {
-        return a.owner < b.owner;
-    }
-    return a.name < b.name;
+namespace {
+
+bool matches_filters(
+    const Repository& repository,
+    const AnalysisOptions& options)
+{
+    return repository.stars >= options.min_stars
+        && (options.language.empty() || repository.language == options.language);
 }
 
-bool compare_by_forks(const Repository& a, const Repository& b) {
-    if (a.forks != b.forks) {
-        return a.forks > b.forks;
-    }
-    if (a.owner != b.owner) {
-        return a.owner < b.owner;
-    }
-    return a.name < b.name;
-}
+} // namespace
 
-bool compare_by_updated(const Repository& a, const Repository& b) {
-    if (a.updated_at != b.updated_at) {
-        return a.updated_at > b.updated_at;
-    }
-    if (a.owner != b.owner) {
-        return a.owner < b.owner;
-    }
-    return a.name < b.name;
-}
+std::vector<Repository> RepositoryAnalyzer::analyze(
+    const std::vector<Repository>& repositories,
+    const AnalysisOptions& options,
+    const SortStrategy& sort_strategy) const
+{
+    std::vector<Repository> selected;
+    selected.reserve(repositories.size());
+    std::copy_if(
+        repositories.begin(),
+        repositories.end(),
+        std::back_inserter(selected),
+        [&options](const Repository& repository) {
+            return matches_filters(repository, options);
+        });
 
-void sort_repositories(std::vector<Repository>& rows, const std::string& sort_key) {
-    if (sort_key == "stars") {
-        std::sort(rows.begin(), rows.end(), compare_by_stars);
-    } else if (sort_key == "forks") {
-        std::sort(rows.begin(), rows.end(), compare_by_forks);
-    } else if (sort_key == "updated") {
-        std::sort(rows.begin(), rows.end(), compare_by_updated);
-    } else {
-        throw std::invalid_argument("Unsupported sot key: " + sort_key);
+    sort_strategy.sort(selected);
+    if (selected.size() > options.top_n) {
+        selected.resize(options.top_n);
     }
-}
-
-void select_top_n(std::vector<Repository>& rows, std::size_t top_n) {
-    if (rows.size() > top_n) {
-        rows.resize(top_n);
-    }
+    return selected;
 }

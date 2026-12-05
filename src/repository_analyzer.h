@@ -1,12 +1,22 @@
 #pragma once
-#include <cstddef>
-#include <string>
+
+// RepositoryAnalyzer owns the Filter -> Sort -> Top N analysis pipeline.
+
 #include <vector>
+
+#include "analysis_options.h"
 #include "repository.h"
+#include "sort_strategy.h"
 
-bool compare_by_stars(const Repository& a, const Repository& b);
-bool compare_by_forks(const Repository& a, const Repository& b);
-bool compare_by_updated(const Repository& a, const Repository& b);
-
-void sort_repositories(std::vector<Repository>& rows, const std::string& sort_key);
-void select_top_n(std::vector<Repository>& rows, std::size_t top_n);
+class RepositoryAnalyzer {
+public:
+    // Filter -> Sort -> Top N. Returns a new vector; never modifies the input.
+    //   Filter: stars >= options.min_stars, and language == options.language
+    //           when options.language is non-empty (exact, case-sensitive).
+    //   Sort:   delegate to sort_strategy.
+    //   Top N:  keep the first options.top_n (all of them if fewer remain).
+    std::vector<Repository> analyze(
+        const std::vector<Repository>& repositories,
+        const AnalysisOptions& options,
+        const SortStrategy& sort_strategy) const;
+};

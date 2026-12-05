@@ -12,7 +12,7 @@
 
 #include "command_line_parser.h"
 #include "parsed_command.h"
-#include "repository_analyzer_v2.h"
+#include "repository_analyzer.h"
 #include "repository_exporter.h"
 #include "repository_reporter.h"
 #include "repository_source.h"

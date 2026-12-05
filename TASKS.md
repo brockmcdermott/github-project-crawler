@@ -1,5 +1,9 @@
 # Milestone 4 Task Breakdown
 
+> **Status:** Complete. This file preserves the team's implementation plan; the
+> final architecture, design changes, and evaluation results are recorded in
+> [design.md](design.md).
+
 This splits the refactoring in [design.md](design.md) into tasks that three people can build at the same time without waiting on each other.
 
 ## What the plan actually asks for

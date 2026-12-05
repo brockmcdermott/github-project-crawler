@@ -1,14 +1,14 @@
 # GitHub Project Crawler System Design
 
-This document proposes an object-oriented refactoring of the existing GitHub Project Crawler. It describes the planned design and tests; it does not claim that the refactoring has been implemented.
+This document records the final object-oriented implementation of the GitHub Project Crawler, the design changes made during implementation, and the results of the Milestone 4 evaluation.
 
 ## Overview
 
-The GitHub Project Crawler currently runs two modes out of one `main()`: collection mode builds a `SearchOptions` value, sends it through `GitHubClient` to GitHub's Search API, hands the response body to `RepositoryParser`, and uses `RepositoryStore` to print the results and save them to `repositories.json`. Analysis mode builds an `AnalysisOptions` value, loads a local JSON dataset through `DataLoader`, filters it with `repository_filter`, sorts and truncates it with `repository_analyzer`, and prints/exports the result through `Reporter` and `JsonExporter`. Both modes work, and the acceptance criteria for Milestones 1 and 2 are met, but the implementation is a collection of free functions and namespaces (`DataLoader::`, `RepositoryStore::`, `Reporter::`, `JsonExporter::`) coordinated directly inside `main()`.
+The GitHub Project Crawler now runs collection and analysis through one `CrawlerApplication`. Collection acquires normalized repositories through `GitHubRepositorySource`, reports them, and exports them to `repositories.json`. Analysis acquires a local dataset through `JsonRepositorySource`, delegates Filter -> Sort -> Top N to `RepositoryAnalyzer`, reports the selected repositories, and exports the same selection. The production `main()` is only a composition root: it converts `argv`, constructs the concrete collaborators, and calls `CrawlerApplication::run()`.
 
-That style creates three recurring problems. First, `main()` itself decides which mode to run, builds every collaborator, and calls each step directly, so the orchestration logic for an entire workflow lives in one function with no name of its own and no way to substitute a fake collaborator for testing. Second, the two workflows read and write JSON through two independently written code paths -- `RepositoryParser` for GitHub's response shape and `DataLoader`/`RepositoryStore` for the project's own local schema -- with no shared boundary enforcing that both paths agree on what a normalized `Repository` looks like. Third, because printing and saving are separate free-function calls rather than one consistently reused value, nothing currently guarantees that what gets printed and what gets exported are the same selection in the same order, which is exactly what R9 requires.
+The refactoring addressed three problems in the earlier implementation. Workflow orchestration moved out of `main()` and into a testable application class. Local JSON reading and writing now share `RepositoryJsonCodec`, while GitHub's external response schema remains isolated in `GitHubResponseParser`. Finally, each workflow creates one repository vector and passes that same value to both reporting and export, enforcing identical identity, order, and count.
 
-The proposed design replaces this with a small set of collaborating objects. `IRepositorySource` abstracts "produce normalized `Repository` values," so collection and analysis share one acquisition contract instead of two unrelated code paths. `RepositoryAnalyzer` isolates the filter/sort/top-N pipeline so it can be tested without touching acquisition or output at all. `RepositoryReporter` and `IRepositoryExporter` both receive the exact same selected vector from `CrawlerApplication`, so there is one selection used for both the printed and the exported view rather than two separate calls that could drift apart. `CrawlerApplication` becomes the one place that decides collection vs. analysis, requests the appropriate source from its injected factory, coordinates the workflow, and reports failure -- replacing the orchestration that free functions in `main()` currently handle implicitly.
+The implemented design uses small collaborating objects. `IRepositorySource` abstracts "produce normalized `Repository` values," `RepositoryAnalyzer` isolates analysis, and `IRepositoryExporter` abstracts persistence. `CrawlerApplication` selects the workflow, requests the correct source from its injected factory, coordinates the operations, and converts exceptions into exit status `1`.
 
 ## 1. Requirements
 
@@ -39,7 +39,7 @@ The IDs in this table are the stable references used by the class design and tes
 
 ### 2.1 Shared Design Contract
 
-The proposed classes use the following fixed boundaries:
+The implemented classes use the following boundaries:
 
 | Class or interface | Responsibility | Primary requirements |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ The proposed classes use the following fixed boundaries:
 
 ### 2.2 Representative Shared Interfaces
 
-These declarations establish the boundaries used by all three contributors. They are representative design declarations, not implementation code for this milestone.
+These declarations summarize the public boundaries used by the final implementation.
 
 ```cpp
 struct GitHubRequest {
@@ -132,7 +132,7 @@ public:
 
 ### 2.3 Data Acquisition Design
 
-`Repository` is a plain value object: nine public fields (owner, name, description, stars, forks, language, size, updated time, URL) with no behavior of its own, matching R3. `CollectionOptions` and `AnalysisOptions` are the same kind of value object for the two modes' configuration -- `CollectionOptions` holds the GitHub query and the requested count, `AnalysisOptions` holds the input path, the filter values, the sort key, top-N, and the output path. `CommandLineParser` is the one class that turns raw `argv` into either a validated `CollectionOptions` or a validated `AnalysisOptions`, selecting a mode and applying the documented defaults for whichever fields the user omitted. Centralizing that logic in one class is what lets R1's "reject unknown or malformed options with a clear error" be enforced in exactly one place instead of being duplicated per mode, the way `parse_command_line` and `parse_analysis_command_line` currently do it as two separate free functions.
+`Repository` is a plain value object: nine public fields (owner, name, description, stars, forks, language, size, updated time, URL) with no behavior of its own, matching R3. `CollectionOptions` and `AnalysisOptions` are value objects for the two modes' configuration. `CommandLineParser` is the single class that turns raw `argv` into either validated collection or analysis options, applies defaults, rejects repeated or malformed options, and produces clear errors that name the offending option.
 
 `GitHubRepositorySource` and `JsonRepositorySource` are the two concrete implementations of `IRepositorySource`. `GitHubRepositorySource` holds a `GitHubClient`, a `GitHubResponseParser`, and the `CollectionOptions` for the request it was built to perform; its `load()` sends the request through the client and hands the raw response body to the parser, returning normalized `Repository` values or letting a thrown/propagated error reach `CrawlerApplication`. `JsonRepositorySource` holds a `RepositoryJsonCodec` and the input path for an analysis run; its `load()` asks the codec to read and decode that file. Both classes satisfy the same interface, so `CrawlerApplication` can acquire a `vector<Repository>` for either mode without knowing or caring whether the data came from the network or from disk -- and a test can substitute a third, fake `IRepositorySource` that returns fixed values with no network or filesystem access at all.
 
@@ -233,7 +233,7 @@ The filter predicate is a free helper function in an unnamed namespace in the an
 
 ### 2.5 Class Structure and Relationships
 
-Figure 1 shows the complete proposed class structure. Interface realization is used where behavior is expected to vary at runtime. Composition identifies services whose lifecycle is controlled by `CrawlerApplication`; aggregation identifies collaborators supplied to another object by reference. Dashed arrows show temporary usage of values or services during one workflow.
+Figure 1 shows the final class structure. Interface realization is used where behavior varies at runtime. Composition identifies services whose lifecycle is controlled by `CrawlerApplication`; aggregation identifies collaborators supplied by reference. Dashed arrows show temporary usage during one workflow.
 
 ```mermaid
 classDiagram
@@ -342,6 +342,8 @@ classDiagram
         -RepositoryReporter reporter
         -unique_ptr~IRepositoryExporter~ exporter
         -RepositorySourceFactory make_source
+        -ostream out
+        -ostream err
         +run(arguments) int
         -run_collection(options, source) int
         -run_analysis(options, source) int
@@ -422,7 +424,7 @@ The source completes loading before analysis begins. If loading throws a missing
 
 ### 2.7 Application Coordination and Output Design
 
-`CrawlerApplication` replaces the orchestration that `main()` performs today. Its responsibility is coordination only: it asks `CommandLineParser` for a command, chooses the workflow for that command, connects the collaborators for the workflow, and converts the outcome into an exit status. It does not perform HTTPS requests, JSON parsing, filtering, sorting, printing, or serialization, and every one of those steps belongs to a class described in Sections 2.3-2.6. After the refactoring, `main()` only converts `argv` into a vector of `std::string_view` arguments, constructs a `CrawlerApplication` with the production collaborators, and returns `run(arguments)`.
+`CrawlerApplication` owns workflow coordination. It asks `CommandLineParser` for a command, chooses the workflow, connects its collaborators, and converts the outcome into an exit status. It does not perform HTTPS requests, JSON parsing, filtering, sorting, printing, or serialization. The final `main()` converts `argv` into `std::string_view` values, constructs the production collaborators, and returns `run(arguments)`.
 
 **Important state.** `CrawlerApplication` composes the services shown in Figure 1: `CommandLineParser`, `RepositoryAnalyzer`, `RepositoryReporter`, and one `IRepositoryExporter` implementation owned through `std::unique_ptr`. It also holds a source factory, `make_source`, which builds the `IRepositorySource` for the current command, and a reference to the error stream used for failure messages. The application holds no repositories between runs. The loaded and selected vectors are local values inside a workflow method, so each `run()` call is independent.
 
@@ -488,6 +490,7 @@ private:
     RepositoryReporter reporter_;
     std::unique_ptr<IRepositoryExporter> exporter_;
     RepositorySourceFactory make_source_;
+    std::ostream& out_;
     std::ostream& err_;
 };
 
@@ -556,7 +559,7 @@ sequenceDiagram
 
 ## 3. Test Design
 
-These are planned tests for the proposed design. They will be implemented and executed in the final milestone, and this report does not claim any results for them. Every test is deterministic. None contacts the live GitHub API: application-level collection behavior uses a fake `IRepositorySource`, while GitHub request construction and response parsing are tested separately with controlled values and saved fixtures. Output files are written only inside a temporary directory created and removed by each test.
+The following tests were implemented and executed for the final design. Every automated test is deterministic. None contacts the live GitHub API: application-level collection behavior uses a fake `IRepositorySource`, while GitHub request construction and response parsing use controlled values and saved fixtures. Tests that write files use temporary directories that are removed afterward.
 
 Shared fixtures used below:
 
@@ -593,7 +596,7 @@ Fakes replace live GitHub for three reasons. First, live results change daily (s
 
 Each requirement maps to at least one normal case and, where it has failure behavior, at least one error case:
 
-| Requirement | Planned tests |
+| Requirement | Implemented tests |
 | --- | --- |
 | R1 | T1, T2, T15, T16, T17 |
 | R2 | T4, T6 |
@@ -606,7 +609,69 @@ Each requirement maps to at least one normal case and, where it has failure beha
 | R9 | T12, T13, T14, T16 |
 | R10 | T2, T4, T8, T14, T15, T17 |
 
-In the final milestone, each test will be implemented in the existing `tests/` CMake targets and run with `ctest`. The recorded evidence will be the test source, the `ctest` output listing each test ID as passed or failed, and, for T15 and T16, the produced JSON files compared against expected fixtures. Any test that cannot be implemented as designed will be reported with the reason, rather than left out of the coverage table.
+T1-T17 are implemented across eleven CTest executables. Component targets cover request construction, both JSON schemas, command parsing, analysis, sorting, reporting, and exporting. `crawler_application_tests` covers workflow behavior through T15, and `analysis_e2e_tests` runs the production executable for T16-T17. The evaluation evidence is summarized in Section 6.
+
+## 4. Implementation and Design Changes
+
+The implementation follows the class structure and interactions in Section 2. The following refinements were made while joining the independently developed components:
+
+- `main.cpp` became a composition root. It constructs `GitHubClient`, `GitHubResponseParser`, and `RepositoryJsonCodec` before the application, then supplies a source factory that captures those collaborators by reference. The construction order guarantees that each temporary source has valid collaborators for its entire lifetime.
+- `CrawlerApplication` stores both `out_` and `err_` stream references. The original design listed only the error stream, but the application also owns help and success-message presentation. Injecting both streams keeps these behaviors testable.
+- Production sources are compiled once into the `crawler_core` static library. The executable and every component/workflow test link the same implementation, preventing test-only copies from drifting away from production.
+- `RepositoryJsonCodec` is shared by `JsonRepositorySource` and `JsonRepositoryExporter`. GitHub response parsing remains separate because it consumes an external nested schema rather than the project's normalized local schema.
+- The temporary integration filenames `github_client_v2.*` and `repository_analyzer_v2.*` were renamed to their final names. The earlier free-function pipeline and its duplicate tests were removed after the object-oriented pipeline was connected.
+- T16 and T17 were rewritten against the final executable. T16 repeats the same production analysis and compares exact output bytes; T17 captures stdout and stderr separately and verifies that failures create no result files.
+
+The UML relationships and sequence diagrams remain representative of the final implementation. The changes above clarify ownership, build organization, and testability without changing the required collection or analysis behavior.
+
+## 5. C++ Language Features
+
+The final implementation demonstrates the required class relationships and several C++20 language/library features:
+
+| Feature | Implementation evidence |
+| --- | --- |
+| Classes and encapsulation | Clients, parsers, sources, analyzer, reporter, exporter, strategies, and application each own one focused responsibility. |
+| Constructors and destructors | Sources/reporters/exporters receive collaborators through constructors; interface destructors are virtual; temporary-directory test fixtures use RAII cleanup. |
+| Runtime polymorphism | `IRepositorySource`, `IRepositoryExporter`, and `SortStrategy` are abstract interfaces used through base references or pointers. |
+| Smart pointers | Sources and the exporter use `std::unique_ptr` to express exclusive ownership and automatic destruction. |
+| Exceptions | Invalid arguments use `std::invalid_argument`; network, JSON, and filesystem failures use `std::runtime_error`; `CrawlerApplication::run()` is the single catch boundary. |
+| STL and C++20 | The project uses `std::vector`, `std::variant`, `std::optional`, `std::filesystem`, `std::function`, `std::string_view`, algorithms, and `std::format`. |
+
+These features are part of the production design rather than isolated demonstrations. In particular, runtime polymorphism and smart-pointer ownership allow the same application workflow to use production collaborators or deterministic test doubles.
+
+## 6. Evaluation Results
+
+Evaluation was performed on December 4, 2026 with AppleClang 21 in C++20 mode. The project was configured and built with `./build.sh`, then tested with:
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+Final CTest summary:
+
+```text
+100% tests passed, 0 tests failed out of 11
+```
+
+| Evaluation area | Expected result | Actual result | Status |
+| --- | --- | --- | --- |
+| Clean configuration and build | All production and test targets build with Clang/C++20 and no warnings. | Fresh temporary build completed with AppleClang; the executable and eleven test targets linked successfully with no project warnings. | Pass |
+| T1-T2: command parsing | Defaults/help work; malformed, repeated, missing, unsupported, and overflowing values fail clearly. | Parser and application checks returned the expected options and exit statuses; error messages named the relevant option. | Pass |
+| T3-T4: collection workflow | One loaded vector is printed/exported; source/API failures skip output. | Fake-source workflow checks confirmed order, paths, call counts, and failure behavior. | Pass |
+| T5-T8: acquisition and JSON input | GitHub/local schemas normalize all fields and reject malformed input. | Fixture-based parser, codec, and source tests passed for normal, null, missing, malformed, non-array, and wrong-type data. | Pass |
+| T9-T11: analysis | Inclusive filtering, exact language, deterministic sorting, and top-N order are correct. | Analyzer and three strategy tests passed, including tie-breakers, reversed input, empty input, and boundary values. | Pass |
+| T12-T14: output consistency and failures | Printed/exported selections match; empty output is `[]`; failed writes do not claim success or replace valid data. | Application, codec, and exporter tests passed, including missing/read-only destinations and unchanged existing output. | Pass |
+| T15: collection integration | 100 repositories are printed and saved; a later source failure leaves the file unchanged. | Real reporter/exporter with a fake source produced 100 rows/objects; the second run returned `1` and preserved exact bytes. | Pass |
+| T16: production analysis | Final executable filters/sorts/limits correctly; repeated output is byte-identical. | Printed IDs matched exported IDs, all fields and filters were verified, and two runs produced identical JSON and terminal output. | Pass |
+| T17: production failures | Missing input and unknown options return `1`, use stderr, and create no results. | Both cases returned `1`, stdout remained empty, stderr named the cause, and neither result file existed. | Pass |
+| Manual live collection | Production GitHub acquisition returns normalized data and writes `repositories.json`. | An isolated query for `repo:octocat/Hello-World` returned, printed, and saved one complete repository successfully. | Pass |
+
+### Limitations
+
+- Automated tests do not call the live GitHub API because repository rankings, rate limits, credentials, and network availability are nondeterministic. Request construction and response parsing are tested separately, while application collection tests use a fake source. A live query was therefore recorded separately as a manual check.
+- Collection is intentionally limited to one GitHub Search API page and a maximum configured count of 100 repositories.
+- Updated-time ordering assumes GitHub's normalized UTC ISO 8601 timestamp format, for which lexical and chronological order match.
+- The end-to-end test launcher uses POSIX process-status APIs and is intended for the required Clang/macOS or Linux command-line environment. The application code itself is not coupled to that test launcher.
 
 ## Optional Bonus: Strategy Pattern
 
@@ -616,7 +681,7 @@ The analysis workflow is stable--Filter, Sort, then Top N--but the sorting algor
 
 ### Selected Pattern and Participants
 
-The proposed design applies the Strategy pattern to this variation point. `SortStrategy` defines the sorting contract, and `StarsSortStrategy`, `ForksSortStrategy`, and `UpdatedSortStrategy` encapsulate the concrete algorithms. `RepositoryAnalyzer` is the context: it receives a strategy through `analyze()` and delegates only the ordering step. `CrawlerApplication` is responsible for selecting the concrete strategy from the already validated `sort_key`.
+The final implementation applies the Strategy pattern to this variation point. `SortStrategy` defines the sorting contract, and `StarsSortStrategy`, `ForksSortStrategy`, and `UpdatedSortStrategy` encapsulate the concrete algorithms. `RepositoryAnalyzer` is the context: it receives a strategy through `analyze()` and delegates only the ordering step. `CrawlerApplication` selects the concrete strategy from the validated `sort_key`.
 
 ```cpp
 const SortStrategy& CrawlerApplication::select_strategy(
@@ -645,7 +710,7 @@ The selection helper uses one reusable instance of each stateless strategy, matc
 
 For an analysis command, `CrawlerApplication` chooses one strategy and passes it by reference with the loaded repositories and `AnalysisOptions`. `RepositoryAnalyzer` filters into a working vector, invokes the strategy on that vector, then applies top N. The concrete strategy compares its primary field and applies the same owner/name tie-breaking rule. It returns control without printing, exporting, or changing the original loaded vector.
 
-### Expected Improvement
+### Observed Improvement
 
 Strategy keeps `RepositoryAnalyzer` focused on workflow order and supports the open/closed principle: a future sort mode can be added as another `SortStrategy` implementation without changing analyzer logic. Each strategy can be tested directly with ties and boundary data, while analyzer tests can use a fake strategy to verify delegation and Filter -> Sort -> Top N ordering. Runtime selection remains explicit, and the three current algorithms share one interface that is visible in the UML model.
 

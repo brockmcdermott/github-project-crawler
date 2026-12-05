@@ -1,5 +1,5 @@
 #include "collection_options.h"
-#include "github_client_v2.h"
+#include "github_client.h"
 
 #include <iostream>
 #include <optional>

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "collection_options.h"
-#include "github_client_v2.h"
+#include "github_client.h"
 #include "github_response_parser.h"
 #include "repository_source.h"
 
